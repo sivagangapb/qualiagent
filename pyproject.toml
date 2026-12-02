@@ -1,0 +1,32 @@
+[project]
+name = "qualiagent"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "sivagangapb", email = "133790802+sivagangapb@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "langchain-core>=1.8.5",
+    "langchain-ollama>=1.2.0",
+    "langchain-openai>=1.8.5",
+    "langgraph>=1.2.25",
+    "pandas>=3.1.2",
+    "pgvector>=0.5.1",
+    "psycopg[binary]>=3.3.9",
+    "pyarrow>=26.0.1",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+    "requests>=2.34.2",
+    "sentence-transformers>=6.3.0",
+    "streamlit>=1.68.0",
+    "tqdm>=4.70.1",
+]
+
+[project.scripts]
+qualiagent = "qualiagent:main"
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
