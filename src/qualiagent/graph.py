@@ -10,6 +10,7 @@ Run the demo:
 
 import json
 import os
+import re
 import uuid
 from functools import lru_cache
 from typing import Literal, TypedDict
@@ -28,6 +29,9 @@ load_dotenv()
 MAX_RETRIES = 2
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama")   # "ollama" (offline) or "openai"
 
+# Words too generic to prove two categories are about the same part
+GENERIC_WORDS = {"AND", "OR", "SYSTEM", "OTHER", "UNKNOWN", "EQUIPMENT"}
+
 
 # ── 1. The form the analyst must fill in ──────────────────────────────────
 class Analysis(BaseModel):
@@ -43,7 +47,7 @@ class Analysis(BaseModel):
     )
     confidence: Literal["low", "medium", "high"]
     evidence_ids: list[str] = Field(
-        description="IDs of the complaints/recalls you relied on, copied exactly (numbers only, no 'ID' prefix)."
+        description="IDs of the complaints/recalls you relied on, e.g. '11639786' or '20V064000'."
     )
 
 
@@ -81,27 +85,56 @@ def allowed_categories() -> tuple[str, ...]:
     return tuple(r[0] for r in rows)
 
 
+def clean_id(raw: str) -> str:
+    """'ID 11639786' / 'RECALL 20V734000' / '[20V734000]' → '11639786' / '20V734000'.
+    Small LLMs often copy labels along with IDs — fixing that is a job for code, not the LLM."""
+    text = str(raw).strip().strip("[]()'\" ")
+    text = re.sub(r"^(ID|RECALL|COMPLAINT)\s*[:#-]?\s*", "", text, flags=re.IGNORECASE)
+    return text.strip()
+
+
+def clean_ids(raw_ids: list) -> list[str]:
+    seen, out = set(), []
+    for x in raw_ids or []:
+        c = clean_id(x)
+        if c and c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out
+
+
+def same_part(category: str, components: list[str]) -> bool:
+    """Does the recall's component overlap with the predicted category?
+    e.g. 'ENGINE' vs 'ENGINE AND ENGINE COOLING' → True; 'ENGINE' vs 'AIR BAGS' → False."""
+    cat_words = set(re.findall(r"[A-Z]+", category.upper())) - GENERIC_WORDS
+    for comp in components:
+        if comp == category or cat_words & (set(re.findall(r"[A-Z]+", comp.upper())) - GENERIC_WORDS):
+            return True
+    return False
+
+
 SYSTEM_PROMPT = """You are an assistant for vehicle quality engineers.
 Triage a NEW customer complaint using ONLY the evidence provided.
 
 Rules:
 - defect_category: pick exactly ONE from ALLOWED CATEGORIES, copied exactly.
-- matching_recalls: only recall IDs listed under RECALLS that describe the same defect. [] if none fits.
-- evidence_ids: the IDs you actually relied on, copied exactly as shown after 'ID' or 'RECALL'.
+- matching_recalls: only recall IDs from RECALLS that describe the SAME defect as the complaint
+  AND the same part as your defect_category. [] if none fits.
+- evidence_ids: the IDs you actually relied on (the value before the first '|').
 - Never invent IDs. If the evidence is weak, say so and use confidence "low"."""
 
 
 def format_evidence(retrieved: dict) -> str:
-    lines = ["SIMILAR PAST COMPLAINTS:"]
+    lines = ["SIMILAR PAST COMPLAINTS (id | vehicle | parts | text):"]
     for c in retrieved["complaints"]:
         lines.append(
-            f"- ID {c['id']} | {c['model']} {c['year']} | parts: {', '.join(c['components'])} "
+            f"- {c['id']} | {c['model']} {c['year']} | {', '.join(c['components'])} "
             f"| {c['summary'][:400]}"
         )
-    lines.append("\nRECALLS:")
+    lines.append("\nRECALLS (id | parts | text):")
     for r in retrieved["recalls"]:
         lines.append(
-            f"- RECALL {r['id']} | parts: {', '.join(r['components'])} "
+            f"- {r['id']} | {', '.join(r['components'])} "
             f"| {r['summary'][:300]} Consequence: {r['consequence'][:200]}"
         )
     return "\n".join(lines)
@@ -149,28 +182,44 @@ def analyze(state: State) -> dict:
         analysis = {"defect_category": "UNKNOWN OR OTHER", "matching_recalls": [],
                     "root_cause_hypothesis": f"Could not parse LLM output: {err}",
                     "confidence": "low", "evidence_ids": []}
+
+    # Deterministic clean-up: strip labels like 'ID ' / 'RECALL ' the LLM may copy
+    analysis["matching_recalls"] = clean_ids(analysis.get("matching_recalls"))
+    analysis["evidence_ids"] = clean_ids(analysis.get("evidence_ids"))
+    analysis["defect_category"] = str(analysis.get("defect_category", "")).strip().upper()
     return {"analysis": analysis}
 
 
 def critic(state: State) -> dict:
-    """✅ Proofreader: plain rules, no AI. Catches invented IDs and invalid categories."""
+    """✅ Proofreader: plain rules, no AI."""
     a = state["analysis"]
     complaint_ids = {c["id"] for c in state["retrieved"]["complaints"]}
-    recall_ids = {r["id"] for r in state["retrieved"]["recalls"]}
+    recalls_by_id = {r["id"]: r for r in state["retrieved"]["recalls"]}
     issues = []
 
+    # Rule 1: category must be a real one
     if a["defect_category"] not in allowed_categories():
         issues.append(f"'{a['defect_category']}' is not in ALLOWED CATEGORIES.")
 
-    invented_recalls = [x for x in a["matching_recalls"] if x not in recall_ids]
-    if invented_recalls:
-        issues.append(f"These recalls are not in the evidence: {invented_recalls}")
+    # Rule 2: recalls must exist in the evidence …
+    invented = [x for x in a["matching_recalls"] if x not in recalls_by_id]
+    if invented:
+        issues.append(f"These recalls are not in the evidence: {invented}")
 
+    # Rule 3: … AND be about the same part as the predicted category
+    for rid in a["matching_recalls"]:
+        if rid in recalls_by_id and not same_part(a["defect_category"], recalls_by_id[rid]["components"]):
+            issues.append(
+                f"Recall {rid} is about {recalls_by_id[rid]['components']}, "
+                f"not {a['defect_category']}. Remove it or pick the correct recall."
+            )
+
+    # Rule 4: evidence must be cited and must exist
     if not a["evidence_ids"]:
         issues.append("No evidence IDs cited.")
-    invented_evidence = [x for x in a["evidence_ids"] if x not in complaint_ids | recall_ids]
-    if invented_evidence:
-        issues.append(f"These evidence IDs do not exist in the evidence: {invented_evidence}")
+    fake_evidence = [x for x in a["evidence_ids"] if x not in complaint_ids | set(recalls_by_id)]
+    if fake_evidence:
+        issues.append(f"These evidence IDs do not exist in the evidence: {fake_evidence}")
 
     retries = state.get("retries", 0) + (1 if issues else 0)
     return {"critique": issues, "retries": retries}
@@ -218,7 +267,7 @@ def build_graph(human_in_loop: bool = True):
 # ── Demo ──────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     graph = build_graph()
-    config = {"configurable": {"thread_id": str(uuid.uuid4())}}  # one "case file" ID
+    config = {"configurable": {"thread_id": str(uuid.uuid4())}}
 
     complaint = ("While braking at low speed the pedal went soft and the car took much "
                  "longer to stop than usual. A brake warning light came on in the dashboard.")
